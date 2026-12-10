@@ -1,3 +1,6 @@
+> **这是修改版（fork）。** 原版作者 **鼠鼠今天吃嘉然**，原仓库 https://github.com/Kanda-Akihito-Kun/ccb
+> 本仓库 https://github.com/StillMi/ccb 在它基础上加了 CDN 分片健康检查、运行时回退和状态徽标。
+> 改动清单见 [FORK.md](./FORK.md)。版权与许可证（MIT）归原作者，原文保留在 [LICENSE](./LICENSE)。
 # Custom CDN of Bilibili (CCB) - 修改哔哩哔哩的网页视频、直播、番剧的播放源
 
 ## 项目介绍

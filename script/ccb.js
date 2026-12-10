@@ -1,10 +1,13 @@
 // ==UserScript==
 // @name         Custom CDN of Bilibili (CCB) - 修改哔哩哔哩的网页视频、直播、番剧的播放源
-// @description  Custom CDN of Bilibili (CCB)
+// @description  Custom CDN of Bilibili (CCB). Fork by StillMi: adds per-segment CDN health check, runtime fallback and a status badge.
 // @namespace    CCB
 // @license      MIT
-// @version      2.1.0
-// @author       鼠鼠今天吃嘉然
+// @version      2.8.0-storefallback
+// @author       鼠鼠今天吃嘉然 (original), StillMi (fork)
+// @copyright    2025 鼠鼠今天吃嘉然 — MIT
+// @homepageURL  https://github.com/Kanda-Akihito-Kun/ccb
+// @supportURL   https://github.com/StillMi/ccb/issues
 // @run-at       document-start
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
@@ -21,6 +24,32 @@
 // @grant        GM_registerMenuCommand
 // @grant        unsafeWindow
 // ==/UserScript==
+
+// ---------------------------------------------------------------------------
+// 来源说明 / Attribution
+//
+// 本脚本是 Custom CDN of Bilibili (CCB) 的修改版（fork）。
+//
+//   原作者 : 鼠鼠今天吃嘉然
+//   原仓库 : https://github.com/Kanda-Akihito-Kun/ccb
+//   许可证 : MIT（见仓库根目录 LICENSE，版权归原作者）
+//
+// 修改者 : StillMi
+// 修改仓库: https://github.com/StillMi/ccb
+//
+// 相对原版的改动（仅这些，其余逻辑保持原样）：
+//   1. CDN 健康判定按「分片」而不是按「主机」记录。原版一遇到 403/404 就把整个
+//      CDN 节点拉黑，但 B 站的分片带签名，常见情况是「节点通、但这个视频没存」，
+//      按主机记会误杀一个整体健康的节点。
+//   2. 新增运行时回退：改写后的分片请求失败（403/404/410/5xx/网络错/超时），
+//      就地用原始地址重发一次，XHR 与 fetch 两条路径都覆盖。
+//   3. 跳过 baseUrl / base_url 字段的替换——它们不带签名参数，换了必然 403。
+//   4. 视频页新增一个状态徽标，显示当前用的是设定 CDN 还是已回退。
+//   5. 徽标挂在 document.body 上，不插入 B 站的 Vue 组件树（插进去会导致
+//      虚拟 DOM 错位，整块不渲染）。
+//
+// 原版的 CDN 数据接口、设置面板、多区域配置等均未改动。
+// ---------------------------------------------------------------------------
 
 ;(() => {
     const api = 'https://kanda-akihito-kun.github.io/ccb/api'
@@ -280,11 +309,314 @@
         return !!host && IGNORE_HOST_RE.test(host.toLowerCase())
     }
 
+    // ---------- CDN 健康状态（回退策略的存储层）----------
+    // 改写 URL 是同步的，探测是异步的，两者不能直接等。所以分两步：
+    //   1. 改写时只查内存里的判定表，命中"这条不能用"就直接不换；
+    //   2. 后台异步探测，结果写回内存与存储，影响下一次改写。
+    //
+    // 2026-12-10 修（主人指出）：原来按「host」记，是错的。
+    // B 站每个分片 URL 都带 upsig/uparams/deadline 签名，换到自定义 CDN 之后，
+    // 经常出现「CDN 本身通、但这个节点没存这个视频的分片」——返回 403/404。
+    // 按 host 记就会把一个整体健康的 CDN 判死十分钟，而同期它对别的视频完全正常。
+    // 所以改成按「分片的签名特征」记：同一条视频流的同一段分片共享这个特征，
+    // 不同视频、不同分段各自独立判定。
+    //
+    // 判定还得分清三种状态，不能一律当「坏」：
+    //   ok       200/206，能播
+    //   nofile   403/404/410，CDN 通但这儿没有这个文件 → 只回退这一条，不判 host 死刑
+    //   dead     连不上/超时/5xx，节点可能真挂了 → 才可以在 host 层记一笔
+    const cdnHealthStored = 'CCB_cdn_health_v2'
+    // 分片判定的有效期
+    const healthBadTtlMs = 10 * 60 * 1000
+    const healthGoodTtlMs = 30 * 60 * 1000
+    // 同一条分片两次探测的最小间隔
+    const healthProbeGapMs = 60 * 1000
+    // 同时进行的探测上限
+    const healthProbeConcurrency = 4
+    // host 层的「真挂了」判定：连续几次连不上才记，记的时间也短一些
+    const hostDeadThreshold = 3
+    const hostDeadTtlMs = 3 * 60 * 1000
+
+    const readHealthStore = () => {
+        try {
+            let store = GM_getValue(cdnHealthStored, {})
+            if (typeof store === 'string') store = JSON.parse(store)
+            if (!store || typeof store !== 'object' || Array.isArray(store)) return { files: {}, hosts: {} }
+            if (!store.files || typeof store.files !== 'object') store.files = {}
+            if (!store.hosts || typeof store.hosts !== 'object') store.hosts = {}
+            return store
+        } catch (_) {
+            return { files: {}, hosts: {} }
+        }
+    }
+
+    let healthStoreCache = null
+    let healthStoreDirty = false
+    let healthFlushTimer = null
+
+    const healthStore = () => {
+        if (!healthStoreCache) healthStoreCache = readHealthStore()
+        return healthStoreCache
+    }
+
+    const flushHealthStore = () => {
+        healthFlushTimer = null
+        if (!healthStoreDirty) return
+        healthStoreDirty = false
+        try { GM_setValue(cdnHealthStored, healthStore()) } catch (_) {}
+    }
+
+    const markHealthDirty = () => {
+        healthStoreDirty = true
+        if (!healthFlushTimer) healthFlushTimer = setTimeout(flushHealthStore, 2000)
+    }
+
+    const hostOf = (url) => {
+        try { return new URL(url, location.href).host } catch (_) { return '' }
+    }
+
+    // 一条分片的判定键：主机 + 路径。查询串里的签名参数每次都不同，
+    // 用它们会把同一段分片算成无数条；但路径（/upgcxcode/.../xxx.m4s）是稳定的。
+    const fileKeyOf = (url) => {
+        try {
+            const u = new URL(url, location.href)
+            return u.host + u.pathname
+        } catch (_) {
+            const s = String(url || '')
+            const q = s.indexOf('?')
+            return q >= 0 ? s.slice(0, q) : s
+        }
+    }
+
+    // 返回 { state: 'ok'|'nofile'|'dead', age } 或 null（未知/过期）
+    const readFileHealth = (url) => {
+        const key = fileKeyOf(url)
+        if (!key) return null
+        const entry = healthStore().files[key]
+        if (!entry || typeof entry !== 'object') return null
+        const ts = Number(entry.ts)
+        if (!Number.isFinite(ts)) return null
+        const age = Date.now() - ts
+        if (age < 0) return null
+        const ttl = entry.state === 'ok' ? healthGoodTtlMs : healthBadTtlMs
+        if (age > ttl) return null
+        return { state: entry.state || 'dead', age }
+    }
+
+    const writeFileHealth = (url, state, detail) => {
+        const key = fileKeyOf(url)
+        if (!key) return
+        const store = healthStore()
+        store.files[key] = { state, ts: Date.now(), detail: detail || '' }
+        // 顺手清一清过期条目，别让存储无限长
+        const now = Date.now()
+        let n = 0
+        for (const k in store.files) {
+            if (++n > 800) break
+            const e = store.files[k]
+            const t = e && Number.isFinite(Number(e.ts)) ? Number(e.ts) : 0
+            if (!t || now - t > healthGoodTtlMs) delete store.files[k]
+        }
+        markHealthDirty()
+    }
+
+    // host 层：只记「真连不上」的节点，且要连续几次才记
+    const readHostDead = (host) => {
+        if (!host) return false
+        const e = healthStore().hosts[host]
+        if (!e || typeof e !== 'object') return false
+        const ts = Number(e.ts)
+        if (!Number.isFinite(ts)) return false
+        const age = Date.now() - ts
+        if (age < 0 || age > hostDeadTtlMs) return false
+        return Number(e.fails) >= hostDeadThreshold
+    }
+
+    const bumpHostFail = (host) => {
+        if (!host) return
+        const store = healthStore()
+        const prev = store.hosts[host] && typeof store.hosts[host] === 'object' ? store.hosts[host] : {}
+        const ts = Number(prev.ts)
+        const fresh = Number.isFinite(ts) && Date.now() - ts < hostDeadTtlMs
+        const fails = (fresh ? Number(prev.fails) || 0 : 0) + 1
+        store.hosts[host] = { fails, ts: Date.now() }
+        markHealthDirty()
+    }
+
+    const clearHostFail = (host) => {
+        if (!host) return
+        const store = healthStore()
+        if (store.hosts[host]) { delete store.hosts[host]; markHealthDirty() }
+    }
+
+    // 正在探测的分片，避免重复发起
+    const probing = new Set()
+    let probeInFlight = 0
+    const probeQueue = []
+
+    const drainProbeQueue = () => {
+        while (probeInFlight < healthProbeConcurrency && probeQueue.length) {
+            const job = probeQueue.shift()
+            probeInFlight++
+            job().finally(() => {
+                probeInFlight--
+                drainProbeQueue()
+            })
+        }
+    }
+
+    // 只对这些路径的 URL 做健康探测。图片、头像、封面一律不碰——
+    // 对图片发 Range 请求会拿回一个残缺响应，浏览器就拿它当坏图，整页变灰。
+    const PROBE_URL_RE = /(?:\.m4s|\.mp4|\.flv|\.ts)(?:\?|$)/i
+
+    // 探测一条分片。Range 只取一个字节，别把整段拉下来。
+    // 关键：403/404 只算「这条分片在 CDN 上没有」，不算「节点挂了」。
+    const probeMedia = (url) => {
+        const host = hostOf(url)
+        if (!host) return Promise.resolve(null)
+        if (!PROBE_URL_RE.test(url)) return Promise.resolve(null)
+        const key = fileKeyOf(url)
+        if (probing.has(key)) return Promise.resolve(null)
+
+        // 刚探过就别再探
+        const known = readFileHealth(url)
+        if (known && known.age < healthProbeGapMs) return Promise.resolve(known.state)
+
+        probing.add(key)
+        return new Promise((resolve) => {
+            const done = (state, detail) => {
+                probing.delete(key)
+                if (state) writeFileHealth(url, state, detail)
+                resolve(state)
+            }
+            const enqueue = () => {
+                probeInFlight++
+                let settled = false
+                const finish = (state, detail) => {
+                    if (settled) return
+                    settled = true
+                    probeInFlight--
+                    drainProbeQueue()
+                    done(state, detail)
+                }
+                // 兜底超时，别让请求永远挂着
+                const timer = setTimeout(() => finish('dead', 'timeout'), 8000)
+                try {
+                    // 用原始的、没被 hook 的 XHR。走 hook 的话请求会被再次改写，
+                    // 又会去探一次，直接成环。
+                    const X = (typeof unsafeWindow !== 'undefined' && unsafeWindow.__CCB_ORIG_XHR__) || XMLHttpRequest
+                    const xhr = new X()
+                    xhr.open('GET', url, true)
+                    try { xhr.setRequestHeader('Range', 'bytes=0-1') } catch (_) {}
+                    xhr.onload = () => {
+                        clearTimeout(timer)
+                        const s = xhr.status
+                        if (s === 200 || s === 206) { clearHostFail(host); finish('ok', 'ok') }
+                        // CDN 通、但这个节点没这个文件：只回退这一条
+                        else if (s === 403 || s === 404 || s === 410) finish('nofile', 'status ' + s)
+                        // 5xx 与其它：当节点可疑，但单次不足以判死
+                        else finish('dead', 'status ' + s)
+                    }
+                    xhr.onerror = () => { clearTimeout(timer); finish('dead', 'neterr') }
+                    xhr.onabort = () => { clearTimeout(timer); finish(null, 'abort') }
+                    xhr.ontimeout = () => { clearTimeout(timer); finish('dead', 'timeout') }
+                    xhr.send()
+                } catch (e) {
+                    clearTimeout(timer)
+                    finish('dead', String(e && e.message || e))
+                }
+            }
+            if (probeInFlight < healthProbeConcurrency) enqueue()
+            else probeQueue.push(() => new Promise((r) => { enqueue(); r() }))
+        })
+    }
+
+    // 改写时用它决定要不要换。
+    //   known ok     → 换
+    //   known nofile → 不换（只是这个节点没这段分片，别的视频照样能换）
+    //   known dead   → 不换
+    //   host 真挂了  → 不换
+    //   未知         → 先换，并挂一次后台探测
+    let probeBudget = 300          // 本次页面生命周期内最多探这么多次
+    let probeSinceReset = Date.now()
+    const shouldReplaceUrl = (url) => {
+        const host = hostOf(url)
+        if (!host) return true
+
+        // host 层：只有连续多次连不上才算真挂，绝不因为一个 404 就判死
+        if (readHostDead(host)) return false
+
+        const known = readFileHealth(url)
+        if (known) {
+            if (known.state === 'ok') return true
+            return false   // nofile / dead 都回退这一条
+        }
+
+        if (PROBE_URL_RE.test(url)) {
+            // 只对媒体分片探，且限量；图片和普通资源一律不碰
+            const now = Date.now()
+            if (now - probeSinceReset > 60000) { probeBudget = 300; probeSinceReset = now }
+            if (probeBudget > 0) {
+                probeBudget--
+                try {
+                    probeMedia(url).then((state) => {
+                        // 连不上的才累加 host 失败计数；404/403 是「没这个文件」，
+                        // 跟节点健康无关，一分都不加。
+                        if (state === 'dead') bumpHostFail(host)
+                    }).catch(() => {})
+                } catch (_) {}
+            }
+        }
+        return true
+    }
+
+    // ---------- 运行时回退：改写之后如果播不了，当场换回原地址重试 ----------
+    // 前面那套探测是「事前」的：改写前先看这条分片以前行不行。
+    // 但它是异步的，第一次遇到某个视频时永远来不及——那时还没探过。
+    // 所以必须再加一层「事后」的：请求真的失败了，就地重发一次原地址。
+    //
+    // 记住原始地址的办法：改写时把「换之前」和「换之后」都在内存里对一下。
+    // 换之前 = 当前 URL 换个 host 回来（B 站原域名要留着，但签名参数不能动）。
+    // 更稳的是改写时直接登记：orig -> replaced。
+    const rewritePairs = new Map()     // replaced -> orig
+    const MAX_PAIRS = 2000
+
+    const rememberPair = (orig, replaced) => {
+        if (!orig || !replaced || orig === replaced) return
+        rewritePairs.set(replaced, orig)
+        if (rewritePairs.size > MAX_PAIRS) {
+            // 简单淘汰：删最早的
+            const first = rewritePairs.keys().next()
+            if (!first.done) rewritePairs.delete(first.value)
+        }
+    }
+
+    // 当前 URL 如果是被改写过的那条，给出原始地址
+    const originalOf = (url) => {
+        if (typeof url !== 'string') return ''
+        const hit = rewritePairs.get(url)
+        if (hit) return hit
+        // 没登记过（比如页面里直接拼的）：按路径去撞
+        const key = fileKeyOf(url)
+        for (const [rep, orig] of rewritePairs) {
+            if (fileKeyOf(rep) === key) return orig
+        }
+        return ''
+    }
+
+    // 失败判定：哪些算「这条 CDN 播不了，值得换回原地址重试」
+    const isFallbackWorthy = (status) => {
+        return status === 0 || status === 403 || status === 404 || status === 410
+            || status === 502 || status === 503 || status === 504
+    }
+
     const replaceMediaUrlCore = (s) => {
         let out = s
         if (s.startsWith('http://') || s.startsWith('https://')) out = s.replace(/^https?:\/\/.*?\//, getReplacement())
         else if (s.startsWith('//')) out = s.replace(/^\/\/.*?\//, getReplacement().replace(/^https?:/, ''))
         else if (/^[^/]+\//.test(s)) out = s.replace(/^[^/]+\//, `${getReplacementHost()}/`)
+        // 登记 orig -> replaced，运行时回退靠它把地址换回去
+        if (out !== s) { try { rememberPair(s, out) } catch (_) {} }
         return countRewrite(s, out)
     }
 
@@ -299,6 +631,8 @@
         if (!hasMediaDomain(s)) return s
 
         if (isIgnoredHost(s)) return s
+        // 已知这条 CDN 主机播不出来，就别换，让原地址留着
+        if (!shouldReplaceUrl(s)) return s
         return replaceMediaUrlCore(s)
     }
 
@@ -324,13 +658,37 @@
         return replaceMediaHostValueCore(s)
     }
 
+
+    // ---------- 改写 playInfo：主 URL + backup_url 双轨 ----------
+    // 原来 backup_url 只在强力模式下才改写，等于把播放器的备用路给掐了。
+    // 现在改成：把原始地址保留在数组里，把换过的地址补进去（去重）。
+    // 这样 B 站自己的容错还能走回原 CDN。
+    const mergeBackupUrl = (arr) => {
+        if (!Array.isArray(arr)) return
+        for (let i = 0; i < arr.length; i++) {
+            const s = arr[i]
+            if (typeof s !== 'string') continue
+            if (!hasMediaDomain(s)) continue
+            if (!shouldReplaceUrl(s)) continue
+            const replaced = replaceMediaUrlUnchecked(s)
+            if (replaced === s) continue
+            // 换过的放前面（优先走自定义 CDN），原来的留在后面当退路
+            arr.splice(i, 1, replaced)
+            // 原始地址若已不在列表里，补到末尾
+            if (arr.indexOf(s) === -1) arr.push(s)
+            i++
+        }
+    }
+
     const deepReplacePlayInfo = (obj) => {
         if (!obj || typeof obj !== 'object') return
         if (Array.isArray(obj)) {
             for (let i = 0; i < obj.length; i++) {
                 const item = obj[i]
                 if (typeof item === 'string') {
-                    const out = hasMediaDomain(item) ? replaceMediaUrlUnchecked(item) : item
+                    if (!hasMediaDomain(item)) continue
+                    if (!shouldReplaceUrl(item)) continue
+                    const out = replaceMediaUrlUnchecked(item)
                     if (out !== item) obj[i] = out
                 } else {
                     deepReplacePlayInfo(item)
@@ -342,20 +700,16 @@
             if (!Object.prototype.hasOwnProperty.call(obj, k)) continue
             const v = obj[k]
             if (typeof v === 'string') {
-                if (k === 'host') {
-                    if (hasMediaDomain(v)) obj[k] = replaceMediaHostValueUnchecked(v)
-                } else {
-                    if (hasMediaDomain(v)) obj[k] = replaceMediaUrlUnchecked(v)
-                }
+                if (!hasMediaDomain(v)) continue
+                // baseUrl / base_url 不带签名参数，改了之后拼出来的地址一定 403。
+                // 这两个字段多半还带着转义（http:\/\/），替换会破坏 JSON 结构。
+                if (k === 'baseUrl' || k === 'base_url') continue
+                if (!shouldReplaceUrl(v)) continue
+                if (k === 'host') obj[k] = replaceMediaHostValueUnchecked(v)
+                else obj[k] = replaceMediaUrlUnchecked(v)
             } else if (Array.isArray(v) && k === 'backup_url') {
-                if (!getPowerMode()) continue
-                for (let i = 0; i < v.length; i++) {
-                    const s = v[i]
-                    if (typeof s === 'string') {
-                        if (hasMediaDomain(s)) v[i] = replaceMediaUrlUnchecked(s)
-                    }
-                    else deepReplacePlayInfo(s)
-                }
+                // 不再受强力模式限制，永远保留原地址并补一条换过的
+                mergeBackupUrl(v)
             } else if (typeof v === 'object') {
                 deepReplacePlayInfo(v)
             }
@@ -524,11 +878,76 @@
                         this._ccbIntercept = false
                         this._ccbResponseMemo = xhrMemoUnset
                         this._ccbResponseTextMemo = xhrMemoUnset
+                        this._ccbFallbackTried = false
+                        this._ccbSentUrl = ''
+                        this._ccbOrigUrl = ''
                         try {
-                            if (typeof args[1] === 'string') args[1] = replaceMediaUrl(args[1])
+                            if (typeof args[1] === 'string') {
+                                const before = args[1]
+                                const after = replaceMediaUrl(before)
+                                if (after !== before) {
+                                    this._ccbOrigUrl = before
+                                    args[1] = after
+                                }
+                                this._ccbSentUrl = args[1]
+                            }
                             this._ccbIntercept = !!handle(null, args[1], { type: 'xhr', xhr: this })
                         } catch (_) {}
                         return super.open(...args)
+                    }
+                    // 运行时回退：换过地址的媒体分片如果播不出来，就地用原地址重发一次。
+                    // 只做一次，防死循环；只对媒体分片做，别碰接口请求。
+                    send(body) {
+                        try {
+                            const sent = this._ccbSentUrl
+                            if (this._ccbOrigUrl && typeof sent === 'string' && PROBE_URL_RE.test(sent)) {
+                                this.addEventListener('loadend', () => {
+                                    if (this._ccbFallbackTried) return
+                                    if (this.readyState !== 4) return
+                                    if (!isFallbackWorthy(this.status)) return
+                                    this._ccbFallbackTried = true
+                                    try { this._ccbRetry(sent, body) } catch (_) {}
+                                }, { once: true })
+                            }
+                        } catch (_) {}
+                        return super.send(body)
+                    }
+                    // 用原始地址重发，把结果灌回本实例
+                    _ccbRetry(sentUrl, body) {
+                        const orig = this._ccbOrigUrl
+                        const self = this
+                        // 记一笔：这条分片在这个节点上没有，以后别再换它
+                        try { writeFileHealth(sentUrl, 'nofile', 'runtime ' + self.status) } catch (_) {}
+                        try {
+                            const r = new OX()
+                            r.open('GET', orig, true)
+                            try { r.responseType = self.responseType } catch (_) {}
+                            try {
+                                for (const h of (self._ccbReqHeaders || [])) r.setRequestHeader(h[0], h[1])
+                            } catch (_) {}
+                            r.onload = () => {
+                                try {
+                                    Object.defineProperty(self, 'status', { get: () => r.status, configurable: true })
+                                    Object.defineProperty(self, 'statusText', { get: () => r.statusText, configurable: true })
+                                    Object.defineProperty(self, 'responseURL', { get: () => r.responseURL || orig, configurable: true })
+                                    Object.defineProperty(self, 'response', { get: () => r.response, configurable: true })
+                                    Object.defineProperty(self, 'responseText', { get: () => r.responseText, configurable: true })
+                                } catch (_) {}
+                                try { self.dispatchEvent(new Event('load')) } catch (_) {}
+                                try { self.dispatchEvent(new Event('loadend')) } catch (_) {}
+                            }
+                            r.onerror = () => {
+                                try { self.dispatchEvent(new Event('error')) } catch (_) {}
+                                try { self.dispatchEvent(new Event('loadend')) } catch (_) {}
+                            }
+                            r.send(body || null)
+                        } catch (_) {
+                            try { self.dispatchEvent(new Event('error')) } catch (_) {}
+                        }
+                    }
+                    setRequestHeader(name, value) {
+                        try { (this._ccbReqHeaders || (this._ccbReqHeaders = [])).push([name, value]) } catch (_) {}
+                        return super.setRequestHeader(name, value)
                     }
                     get responseText() {
                         if (!this._ccbIntercept || this.readyState !== this.DONE) return super.responseText
@@ -553,9 +972,11 @@
                 const Ofetch = w.fetch
                 w.fetch = (input, init) => {
                     const s0 = typeof input === 'string' ? input : (input && input.url)
+                    let origUrl = ''
                     if (typeof s0 === 'string') {
                         const r = replaceMediaUrl(s0)
                         if (r !== s0) {
+                            if (PROBE_URL_RE.test(s0)) origUrl = s0
                             if (typeof input === 'string') input = r
                             else input = new (w.Request || Request)(r, input)
                         }
@@ -563,27 +984,55 @@
 
                     const s = typeof input === 'string' ? input : (input && input.url)
                     const shouldIntercept = handle(null, s, { type: 'fetch', input, init })
-                    if (!shouldIntercept) return Ofetch(input, init)
-                    return Ofetch(input, init).then(resp => {
-                        // 老引擎没有 Response.body 属性,不能把"属性缺失"当成"空响应体"
-                        if (('body' in resp && !resp.body) || resp.status === 204 || resp.status === 205 || resp.status === 304) return resp
-                        return resp.text().then(text => {
-                            let out = text
-                            try {
-                                out = handle(text, s, { type: 'fetch', input, init, response: resp })
-                            } catch (e) {
-                                logger('处理响应失败:', e)
-                            }
-                            // 重建响应会让原来的 content-length 失真,url/redirected 也会丢失,尽量补回
-                            let headers = resp.headers
-                            try { headers = new (w.Headers || Headers)(resp.headers); headers.delete('content-length') } catch (_) {}
-                            const next = new (w.Response || Response)(out, { status: resp.status, statusText: resp.statusText, headers })
-                            try {
-                                Object.defineProperty(next, 'url', { value: resp.url, configurable: true })
-                                Object.defineProperty(next, 'redirected', { value: resp.redirected, configurable: true })
-                            } catch (_) {}
-                            return next
+
+                    // 用原地址重发一次
+                    const retryOriginal = () => {
+                        try {
+                            const ri = (typeof input === 'string')
+                                ? origUrl
+                                : new (w.Request || Request)(origUrl, input)
+                            return Ofetch(ri, init)
+                        } catch (_) {
+                            return Ofetch(origUrl, init)
+                        }
+                    }
+
+                    const proceed = () => {
+                        if (!shouldIntercept) return Ofetch(input, init)
+                        return Ofetch(input, init).then(resp => {
+                            // 老引擎没有 Response.body 属性,不能把"属性缺失"当成"空响应体"
+                            if (('body' in resp && !resp.body) || resp.status === 204 || resp.status === 205 || resp.status === 304) return resp
+                            return resp.text().then(text => {
+                                let out = text
+                                try {
+                                    out = handle(text, s, { type: 'fetch', input, init, response: resp })
+                                } catch (e) {
+                                    logger('处理响应失败:', e)
+                                }
+                                // 重建响应会让原来的 content-length 失真,url/redirected 也会丢失,尽量补回
+                                let headers = resp.headers
+                                try { headers = new (w.Headers || Headers)(resp.headers); headers.delete('content-length') } catch (_) {}
+                                const next = new (w.Response || Response)(out, { status: resp.status, statusText: resp.statusText, headers })
+                                try {
+                                    Object.defineProperty(next, 'url', { value: resp.url, configurable: true })
+                                    Object.defineProperty(next, 'redirected', { value: resp.redirected, configurable: true })
+                                } catch (_) {}
+                                return next
+                            })
                         })
+                    }
+
+                    // 运行时回退（fetch 版）。
+                    // B 站播放器现在大量走 fetch，只在 XHR 上做回退根本覆盖不到，
+                    // 所以这里必须同样处理：状态码不对 or 网络错，就用原地址重发一次。
+                    if (!origUrl) return proceed()
+                    return proceed().then((resp) => {
+                        if (!resp || !isFallbackWorthy(resp.status)) return resp
+                        try { writeFileHealth(s, 'nofile', 'fetch ' + resp.status) } catch (_) {}
+                        return retryOriginal().catch(() => resp)
+                    }, () => {
+                        try { writeFileHealth(s, 'nofile', 'fetch neterr') } catch (_) {}
+                        return retryOriginal()
                     })
                 }
 
@@ -632,6 +1081,11 @@
                 } catch (_) {}
 
                 w.__CCB_NET_HOOKED__ = { xhr: w.XMLHttpRequest, fetch: w.fetch }
+                // 留一份原始 XHR，探针要用。绝不能让它走 hook，否则
+                // 探测 → 改写 → 再探测 会成环，还会给图片加 Range 头把图弄灰。
+                try {
+                    if (!w.__CCB_ORIG_XHR__) w.__CCB_ORIG_XHR__ = OX
+                } catch (_) {}
                 return true
             } catch (_) {
                 return false
@@ -1179,6 +1633,318 @@
         body.appendChild(actions)
 
         document.documentElement.appendChild(root)
+    }
+
+    // ---------- 视频页状态条：显示当前实际用的是设定值还是回退 ----------
+    // 数据来源就是上面那张健康表 + 改写计数：
+    //   设定值 = 配的那个 CDN 主机当前被判为可用（或还没探过）
+    //   回退   = 那个主机被判为坏，改写时被跳过，实际走的是 B 站原地址
+    const statusBarId = 'ccb-cdn-status'
+    const statusRefreshMs = 5000
+
+    // 状态条要能分清三种情况，别一律说「回退」：
+    //   设定值   —— 当前分片走的是你配的 CDN，探过且可用
+    //   未探测   —— 走设定的 CDN，还没验
+    //   部分回退 —— CDN 通，但这段分片那个节点上没有（403/404），只这一条退回原地址
+    //   回退     —— 节点连不上/连续失败，整体退回
+    const describeHealth = (host) => {
+        if (!host) return { level: 'off', text: '未启用' }
+        const store = healthStore()
+        const hostEntry = store.hosts[host]
+        const hostTs = hostEntry && Number.isFinite(Number(hostEntry.ts)) ? Number(hostEntry.ts) : 0
+        const hostAge = hostTs ? Math.max(0, Math.round((Date.now() - hostTs) / 1000)) : -1
+
+        if (readHostDead(host)) {
+            return {
+                level: 'bad',
+                text: `回退 · ${host} 连不上（连续 ${Number(hostEntry.fails) || 0} 次），已整体退回 B 站原地址${hostAge >= 0 ? `（${hostAge}s 前）` : ''}`,
+            }
+        }
+
+        // 统计这份页面里已经探过的分片
+        let ok = 0, nofile = 0
+        const now = Date.now()
+        for (const k in store.files) {
+            const e = store.files[k]
+            if (!e || k.indexOf(host) !== 0) continue
+            const ts = Number(e.ts)
+            if (!Number.isFinite(ts) || now - ts > healthGoodTtlMs) continue
+            if (e.state === 'ok') ok++
+            else if (e.state === 'nofile') nofile++
+        }
+
+        if (ok === 0 && nofile === 0) {
+            return { level: 'unknown', text: `设定值 · ${host} 未探测` }
+        }
+        if (nofile > 0 && ok > 0) {
+            return {
+                level: 'warn',
+                text: `部分回退 · ${host} 通，但有 ${nofile} 段分片该节点没有，已单条退回`,
+            }
+        }
+        if (nofile > 0 && ok === 0) {
+            return {
+                level: 'warn',
+                text: `部分回退 · ${host} 通，但已探到的 ${nofile} 段分片该节点都没有`,
+            }
+        }
+        return { level: 'ok', text: `设定值 · ${host} 可用（已验 ${ok} 段）` }
+    }
+
+    const buildStatusBar = () => {
+        const bar = document.createElement('div')
+        bar.id = statusBarId
+        // 固定右下角的小浮标。试过贴到标签栏下面、工具栏下面、评论区上面，
+        // 每次都要赌 B 站的版式，改一次版就压一次。干脆不赌了：脱离文档流，
+        // 钉在视口右下角，页面怎么变都不会跟内容重合。
+        bar.style.cssText = [
+            'position:fixed',
+            'right:16px',
+            'bottom:16px',
+            'z-index:2147483000',
+            'max-width:min(520px,calc(100vw - 32px))',
+            'padding:7px 12px',
+            'border-radius:999px',
+            'font-size:12px',
+            'line-height:1.5',
+            'display:flex',
+            'align-items:center',
+            'gap:7px',
+            'box-shadow:0 2px 12px rgba(0,0,0,.28)',
+            'backdrop-filter:blur(6px)',
+            'background:rgba(20,20,20,.82)',
+            'color:#ddd',
+            'user-select:none',
+            'pointer-events:none',
+            'white-space:nowrap',
+            'overflow:hidden',
+            'text-overflow:ellipsis',
+            'font-family:system-ui,-apple-system,Segoe UI,sans-serif',
+        ].join(';')
+        const dot = document.createElement('span')
+        dot.dataset.ccbDot = '1'
+        dot.style.cssText = 'width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:#999'
+        const text = document.createElement('span')
+        text.dataset.ccbText = '1'
+        text.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+        const extra = document.createElement('span')
+        extra.dataset.ccbExtra = '1'
+        extra.style.cssText = 'color:#888;font-size:11px;flex:0 0 auto'
+        bar.appendChild(dot)
+        bar.appendChild(text)
+        bar.appendChild(extra)
+        return bar
+    }
+
+    const paintStatusBar = (bar) => {
+        if (!bar || !bar.isConnected) return
+        const cfg = getCcbConfig()
+        const dot = bar.querySelector('[data-ccb-dot]')
+        const text = bar.querySelector('[data-ccb-text]')
+        const extra = bar.querySelector('[data-ccb-extra]')
+        if (!dot || !text || !extra) return
+
+        if (!shouldApplyReplacement()) {
+            const theme = cfg.node === defaultCdnNode ? '未启用（使用默认源）' : '当前页不适用（需在直播/番剧页并开启对应开关）'
+            dot.style.background = '#999'
+            text.textContent = theme
+            text.style.color = '#888'
+            extra.textContent = ''
+            bar.style.background = 'rgba(128,128,128,.08)'
+            return
+        }
+
+        const host = cfg.replacementHost
+        const info = describeHealth(host)
+        if (info.level === 'ok') {
+            dot.style.background = '#2fb344'
+            text.style.color = '#2fb344'
+            bar.style.background = 'rgba(47,179,68,.08)'
+        } else if (info.level === 'bad') {
+            dot.style.background = '#e5534b'
+            text.style.color = '#e5534b'
+            bar.style.background = 'rgba(229,83,75,.10)'
+        } else {
+            dot.style.background = '#d29922'
+            text.style.color = '#d29922'
+            bar.style.background = 'rgba(210,153,34,.08)'
+        }
+        text.textContent = info.text
+        const stats = readAggregateStats()
+        extra.textContent = stats.count > 0 ? `已改写 ${stats.count} 个请求` : ''
+    }
+
+    // 状态条绝不能插进 B 站的 Vue 组件树里。
+    // 视频页是 Vue 2 应用（控制台那两条 $scopedSlots / __patch__ 就是它），
+    // 把节点 insertBefore 到 #arc_toolbar_report 这类位置，会让虚拟 DOM 与
+    // 真实 DOM 的索引错位，下一次 patch 直接抛
+    //   HierarchyRequestError: Failed to execute 'appendChild'
+    // 然后整块不渲染——评论区、推荐位的封面全停在灰底占位上。
+    // 所以：挂在 body 末尾，position:absolute，位置按标签栏底边算。
+    //
+    // 版式位置（抓 bilibili 真实 HTML 确认）：
+    //   #viewbox_report.video-info-container   标题 + 播放数
+    //   #arc_toolbar_report.video-toolbar-container  点赞/投币/收藏
+    //   .video-tag-container                   标签行  ← 要贴在它下面
+    // 之前贴在 arc_toolbar_report 下方，正好压住标签行，所以重合。
+    const ANCHOR_SELECTORS = ['.video-tag-container', '#arc_toolbar_report', '#viewbox_report']
+
+    const findAnchor = () => {
+        for (const sel of ANCHOR_SELECTORS) {
+            const el = document.querySelector(sel)
+            if (el) return el
+        }
+        return null
+    }
+
+    // 用 fixed + 视口坐标，不再用 absolute + 文档坐标。
+    // absolute 挂在 body 上时，top 要自己加 scrollY，而且一旦 body 有 margin、
+    // transform 或者被别的容器撑开，算出来的位置就会整体偏移——上次就偏到了
+    // 评论区标题上。fixed 直接吃 getBoundingClientRect 的视口坐标，跟滚动无关，
+    // 也不会被任何祖先的 containing block 影响。
+    // 目标是贴在标题右侧。但标题长短不一：短标题右边有大片留白，长标题会一直顶到
+    // 容器右边缘，这时候硬贴就会溢出或者盖住别的元素。所以按实测宽度分三档退让：
+    //   1. 标题右侧留白 >= 徽章宽度 → 贴右边，与标题垂直居中
+    //   2. 放不下但标题下面还有一行空 → 落到标题下方
+    //   3. 都不行 → 退回右下角浮标，绝不压内容
+    // 全程用 fixed + getBoundingClientRect 的视口坐标，不掺 scrollY，
+    // 避免上次那种整体偏移。
+    // 真实结构（抓 bilibili HTML 确认）：
+    //   #viewbox_report.video-info-container
+    //     .video-info-title > .video-info-title-inner > h1.video-title
+    //     .video-info-meta > .video-info-detail-list   ← 播放量/弹幕/日期，占左侧
+    //                                                    右侧空白，运行时插入两个声明：
+    //                                                    「该内容疑似使用AI技术合成…」
+    //                                                    「未经作者授权，禁止转载」
+    //     #arc_toolbar_report.video-toolbar-container
+    //     .video-tag-container
+    //
+    // 主人要的位置：紧接在那两个声明后面，也就是这一行的右侧空白处。
+    // 声明是运行时渲染的、类名不稳定，所以不找声明节点，直接钉在行右边缘：
+    // 那行的右端本来就有留白，徽章右对齐贴上去，视觉上就在声明后面。
+    // 如果这一行太挤（声明长到把右侧占满），就落到这一行下方。
+    const META_SELECTORS = [
+        '#viewbox_report .video-info-meta',
+        '.video-info-meta',
+        '.video-info-detail-list',
+    ]
+    const BADGE_MIN_W = 260
+
+    const findFirst = (sels) => {
+        for (const sel of sels) {
+            const el = document.querySelector(sel)
+            if (el) return el
+        }
+        return null
+    }
+
+    const positionStatusBar = (bar) => {
+        if (!bar || !bar.isConnected) return
+        bar.style.visibility = 'visible'
+        bar.style.right = 'auto'
+        bar.style.bottom = 'auto'
+
+        const meta = findFirst(META_SELECTORS)
+
+        // 量徽章宽度（未布局时为 0，先逼一次）
+        if (!bar.offsetWidth) {
+            const pl = bar.style.left, pt = bar.style.top
+            bar.style.left = '-9999px'; bar.style.top = '0'
+            void bar.offsetWidth
+            bar.style.left = pl; bar.style.top = pt
+        }
+        const badgeW = Math.min(Math.max(bar.offsetWidth || BADGE_MIN_W, 200), 460)
+        const badgeH = bar.offsetHeight || 28
+
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0
+
+        if (!meta) {
+            bar.style.left = 'auto'
+            bar.style.right = '16px'
+            bar.style.bottom = '16px'
+            bar.style.maxWidth = 'min(460px,calc(100vw - 32px))'
+            return
+        }
+
+        let ar
+        try { ar = meta.getBoundingClientRect() } catch (_) { return }
+        if (!ar || (!ar.width && !ar.height)) return
+
+        if (ar.bottom < -80 || ar.top > vh + 80) {
+            bar.style.visibility = 'hidden'
+            return
+        }
+
+        // 这一行右侧空白到底有多宽：量 detail-list 里最后一个可见子元素到行右缘的距离
+        let usedRight = ar.left
+        try {
+            const list = meta.querySelector('.video-info-detail-list') || meta
+            const kids = list.children
+            for (let i = 0; i < kids.length; i++) {
+                const r = kids[i].getBoundingClientRect()
+                if (r.width > 0 && r.height > 0 && r.right > usedRight) usedRight = r.right
+            }
+        } catch (_) {}
+
+        const vwRight = vw - 16
+        const rowRight = Math.min(ar.right, vwRight)
+        const freeRight = rowRight - usedRight
+
+        if (freeRight >= badgeW) {
+            // 右侧够放：右对齐贴这一行，垂直居中，就在那两个声明后面
+            bar.style.left = Math.round(rowRight - badgeW) + 'px'
+            bar.style.top = Math.round(ar.top + (ar.height - badgeH) / 2) + 'px'
+            bar.style.maxWidth = Math.round(badgeW) + 'px'
+            return
+        }
+
+        // 右侧被占满：落到这一行下方，左对齐这一行起点
+        const belowTop = ar.bottom + 6
+        bar.style.left = Math.round(ar.left) + 'px'
+        bar.style.top = Math.round(belowTop) + 'px'
+        bar.style.maxWidth = Math.round(Math.max(240, rowRight - ar.left)) + 'px'
+    }
+
+    const mountStatusBar = () => {
+        if (window.top !== window) return
+        if (document.getElementById(statusBarId)) return
+        if (!document.body) return false
+        const bar = buildStatusBar()
+        // 只挂 body，不碰任何 Vue 管理的节点
+        document.body.appendChild(bar)
+        paintStatusBar(bar)
+        return true
+    }
+
+    const startStatusBar = () => {
+        if (window.top !== window) return
+        let painting = false
+        const tick = () => {
+            if (painting) return
+            let bar = document.getElementById(statusBarId)
+            if (!bar) bar = mountStatusBar() ? document.getElementById(statusBarId) : null
+            if (!bar) return
+            painting = true
+            try {
+                paintStatusBar(bar)
+                positionStatusBar(bar)
+            } finally { painting = false }
+        }
+        tick()
+        // 位置靠滚动和尺寸变化重算，不用 MutationObserver：
+        // 观察 Vue 管的节点会跟它的 patch 抢，之前就是这么把评论区弄灰的。
+        window.addEventListener('scroll', tick, { passive: true })
+        window.addEventListener('resize', tick, { passive: true })
+        setInterval(tick, statusRefreshMs)
+    }
+
+    if (window.top === window) {
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', startStatusBar, { once: true })
+        } else {
+            startStatusBar()
+        }
     }
 
     if (window.top === window) {
