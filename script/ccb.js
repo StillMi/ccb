@@ -3,7 +3,7 @@
 // @description  Custom CDN of Bilibili (CCB). Fork by StillMi: adds per-segment CDN health check, runtime fallback and a status badge.
 // @namespace    CCB
 // @license      MIT
-// @version      2.8.0-storefallback
+// @version      2.9.0-storefallback
 // @author       鼠鼠今天吃嘉然 (original), StillMi (fork)
 // @copyright    2025 鼠鼠今天吃嘉然 — MIT
 // @homepageURL  https://github.com/Kanda-Akihito-Kun/ccb
@@ -611,6 +611,111 @@
             || status === 502 || status === 503 || status === 504
     }
 
+    // ---------- 下载速度计 ----------
+    // 做法参考 realzza/bilibili-accelerator（MIT）的测速思路，但这里是精简版，
+    // 只统计「最近这个窗口内真正在传输的时间」里的字节，不是拿总字节除以墙钟时间。
+    // 原因：播放器是突发式下载——灌满缓冲就停，歇几秒再灌。按墙钟算会把一条
+    // 很快的链路摊成很低的值，看起来像卡了，其实只是没在下载。
+    //
+    // 数据来自 XHR 的 loadend 事件里的 event.loaded（浏览器免费给的字节数），
+    // 不需要额外的网络请求。fetch 那条路拿不到 body 大小，所以不计入。
+    const SPEED_TICK_MS = 1000
+    const SPEED_WINDOW_MS = 3000     // 活跃吞吐的滑动窗口
+    const MIN_TRANSFER_MS = 8        // 短于 8ms 的读取多是缓存命中，别当带宽
+
+    const speedState = {
+        transfers: [],     // { start, end, bytes }
+        mbps: 0,           // 当前显示值（缓动后）
+        avgMbps: 0,        // 慢平均，空闲时回落到这儿
+        peakMbps: 0,
+        bufferSec: 0,
+        sawBytes: false,
+        lastTime: 0,
+        playing: false,
+        timer: null,
+    }
+
+    const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()
+
+    // 活跃吞吐：窗口内 (末字节数 - 首字节数) / (末时间 - 首时间)
+    const activeThroughput = (transfers, now, windowMs) => {
+        const recent = transfers.filter((t) => t.end > now - windowMs)
+        if (!recent.length) return 0
+        let bytes = 0
+        let span = 0
+        for (const t of recent) {
+            bytes += t.bytes
+            span += (t.end - t.start)
+        }
+        if (span <= 0) return 0
+        return (bytes * 1000) / span     // bytes/s
+    }
+
+    const recordTransfer = (start, end, bytes) => {
+        if (!(bytes > 0)) return
+        speedState.sawBytes = true
+        if (end - start >= MIN_TRANSFER_MS) {
+            speedState.transfers.push({ start, end, bytes })
+            if (speedState.transfers.length > 400) speedState.transfers.shift()
+        }
+    }
+
+    const watchedVideo = () => document.querySelector('video')
+
+    const tickSpeed = () => {
+        const now = nowMs()
+        const sample = activeThroughput(speedState.transfers, now, SPEED_WINDOW_MS)
+        speedState.transfers = speedState.transfers.filter((t) => t.end > now - SPEED_WINDOW_MS)
+
+        let playing = false
+        try {
+            const v = watchedVideo()
+            if (v) {
+                if (v.buffered && v.buffered.length) {
+                    speedState.bufferSec = Math.max(0, v.buffered.end(v.buffered.length - 1) - v.currentTime)
+                }
+                playing = !v.paused && !v.ended && v.currentTime !== speedState.lastTime
+                speedState.lastTime = v.currentTime
+            }
+        } catch (_) {}
+
+        if (sample > 0) {
+            speedState.avgMbps = speedState.avgMbps > 0
+                ? speedState.avgMbps + (sample - speedState.avgMbps) * 0.25
+                : sample
+            speedState.mbps += (sample - speedState.mbps) * 0.45
+            if (sample > speedState.peakMbps) speedState.peakMbps = sample
+        } else if (playing) {
+            // 缓冲灌满了、没有在传输：链路是闲的，不是慢，别掉到 0
+            speedState.mbps += (speedState.avgMbps - speedState.mbps) * 0.05
+        } else {
+            speedState.mbps *= 0.8
+            speedState.avgMbps *= 0.8
+        }
+        if (speedState.mbps < 1) speedState.mbps = 0
+        speedState.playing = playing
+    }
+
+    const startSpeedMeter = () => {
+        if (speedState.timer) return
+        try { speedState.timer = setInterval(tickSpeed, SPEED_TICK_MS) } catch (_) {}
+    }
+
+    // 给状态条用的格式化：<1 MB/s 用 KB/s，别显示一串小数
+    const formatSpeed = () => {
+        const bps = speedState.mbps
+        if (!(bps > 0)) return ''
+        const mb = bps / (1024 * 1024)
+        if (mb >= 1) return mb.toFixed(mb >= 100 ? 0 : 1) + ' MB/s'
+        return Math.max(1, Math.round(bps / 1024)) + ' KB/s'
+    }
+
+    const formatBuffer = () => {
+        const s = speedState.bufferSec
+        if (!(s > 0)) return ''
+        return s >= 10 ? Math.round(s) + 's' : s.toFixed(1) + 's'
+    }
+
     const replaceMediaUrlCore = (s) => {
         let out = s
         if (s.startsWith('http://') || s.startsWith('https://')) out = s.replace(/^https?:\/\/.*?\//, getReplacement())
@@ -908,6 +1013,21 @@
                                     if (!isFallbackWorthy(this.status)) return
                                     this._ccbFallbackTried = true
                                     try { this._ccbRetry(sent, body) } catch (_) {}
+                                }, { once: true })
+                            }
+                        } catch (_) {}
+                        // 速度计：媒体分片用 loadend 里的 loaded 记字节数，
+                        // 这是浏览器免费给的，不用额外请求。只在成功时才计。
+                        try {
+                            const su = this._ccbSentUrl
+                            if (typeof su === 'string' && PROBE_URL_RE.test(su)) {
+                                const t0 = nowMs()
+                                this.addEventListener('loadend', (ev) => {
+                                    try {
+                                        if (this.status < 200 || this.status >= 300) return
+                                        const bytes = ev && typeof ev.loaded === 'number' ? ev.loaded : 0
+                                        if (bytes > 0) recordTransfer(t0, nowMs(), bytes)
+                                    } catch (_) {}
                                 }, { once: true })
                             }
                         } catch (_) {}
@@ -1668,7 +1788,8 @@
     //   设定值 = 配的那个 CDN 主机当前被判为可用（或还没探过）
     //   回退   = 那个主机被判为坏，改写时被跳过，实际走的是 B 站原地址
     const statusBarId = 'ccb-cdn-status'
-    const statusRefreshMs = 5000
+    // 1 秒一次：速度数字每跳一次都是 5 秒前的陈旧值会很难看，跟测速计时器对齐
+    const statusRefreshMs = 1000
 
     // 状态条要能分清三种情况，别一律说「回退」：
     //   设定值   —— 当前分片走的是你配的 CDN，探过且可用
@@ -1758,8 +1879,16 @@
         const extra = document.createElement('span')
         extra.dataset.ccbExtra = '1'
         extra.style.cssText = 'color:#888;font-size:11px;flex:0 0 auto'
+        const speed = document.createElement('span')
+        speed.dataset.ccbSpeed = '1'
+        speed.style.cssText = 'color:#4cc9f0;font-size:12px;font-variant-numeric:tabular-nums;flex:0 0 auto;display:none'
+        const buf = document.createElement('span')
+        buf.dataset.ccbBuf = '1'
+        buf.style.cssText = 'color:#8a8a8a;font-size:11px;font-variant-numeric:tabular-nums;flex:0 0 auto;display:none'
         bar.appendChild(dot)
         bar.appendChild(text)
+        bar.appendChild(speed)
+        bar.appendChild(buf)
         bar.appendChild(extra)
         return bar
     }
@@ -1770,7 +1899,31 @@
         const dot = bar.querySelector('[data-ccb-dot]')
         const text = bar.querySelector('[data-ccb-text]')
         const extra = bar.querySelector('[data-ccb-extra]')
+        const speedEl = bar.querySelector('[data-ccb-speed]')
+        const bufEl = bar.querySelector('[data-ccb-buf]')
         if (!dot || !text || !extra) return
+
+        // 速度与缓冲：跟 CDN 状态无关，始终显示（有数才显示）
+        if (speedEl) {
+            const s = formatSpeed()
+            if (s) {
+                speedEl.textContent = s
+                speedEl.style.display = ''
+            } else {
+                speedEl.textContent = ''
+                speedEl.style.display = 'none'
+            }
+        }
+        if (bufEl) {
+            const b = formatBuffer()
+            if (b) {
+                bufEl.textContent = '缓冲 ' + b
+                bufEl.style.display = ''
+            } else {
+                bufEl.textContent = ''
+                bufEl.style.display = 'none'
+            }
+        }
 
         if (!shouldApplyReplacement()) {
             const theme = cfg.node === defaultCdnNode ? '未启用（使用默认源）' : '当前页不适用（需在直播/番剧页并开启对应开关）'
@@ -1960,6 +2113,8 @@
             } finally { painting = false }
         }
         tick()
+        // 测速计时器独立跑（1 秒一次），状态条自己按 statusRefreshMs 重绘
+        startSpeedMeter()
         // 位置靠滚动和尺寸变化重算，不用 MutationObserver：
         // 观察 Vue 管的节点会跟它的 patch 抢，之前就是这么把评论区弄灰的。
         window.addEventListener('scroll', tick, { passive: true })
