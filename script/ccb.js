@@ -17,6 +17,7 @@
 // @match        https://live.bilibili.com/*
 // @match        https://www.bilibili.com/blackboard/*
 // @match        https://player.bilibili.com/*
+// @connect      stillmi.github.io
 // @connect      kanda-akihito-kun.github.io
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -52,7 +53,7 @@
 // ---------------------------------------------------------------------------
 
 ;(() => {
-    const api = 'https://kanda-akihito-kun.github.io/ccb/api'
+    const api = 'https://stillmi.github.io/ccb/api'
     const defaultCdnNode = '使用默认源'
     const manualRegionName = '手动输入'
     const mainHost = 'www.bilibili.com'
@@ -1286,6 +1287,33 @@
 
     const requestJson = async (url) => JSON.parse(await requestText(url))
 
+    // 数据源：优先用自己的 Pages，失败再退回上游原作者的。
+    // 原因：fork 刚建的时候 Pages 还没部署过，api/ 下是空的；上游那份是原作者
+    // 每周维护的，一直在。所以不能只认一个地址，否则首次装上去面板会是一片空白。
+    const upstreamApi = 'https://kanda-akihito-kun.github.io/ccb/api'
+    const apiFallbacks = (u) => {
+        // 传入的已经是完整 URL，把它换成上游同一路径的那份
+        if (typeof u !== 'string') return []
+        if (u.indexOf(api) !== 0) return []
+        const rest = u.slice(api.length)
+        return [u, upstreamApi + rest]
+    }
+    const requestJsonWithFallback = async (url) => {
+        const urls = apiFallbacks(url)
+        let lastErr = null
+        for (const u of urls) {
+            try {
+                const txt = await requestText(u)
+                if (!txt || !txt.trim()) throw new Error('empty response')
+                return JSON.parse(txt)
+            } catch (e) {
+                lastErr = e
+                if (u !== urls[urls.length - 1]) logger('数据源失败，换下一个:', u, String(e && e.message || e))
+            }
+        }
+        throw lastErr || new Error('no data source available')
+    }
+
     const appendOption = (parent, value) => {
         const opt = document.createElement('option')
         opt.value = value
@@ -1361,7 +1389,7 @@
     const getRegionList = async (onSuccess) => {
         let ok = false
         try {
-            const data = await requestJson(`${api}/region.json`)
+            const data = await requestJsonWithFallback(`${api}/region.json`)
             if (!Array.isArray(data)) return
             const regions = data.filter(v => typeof v === 'string')
             regionList = getRegionOptions(regions)
@@ -1374,7 +1402,7 @@
     const getCdnData = async (onSuccess) => {
         let ok = false
         try {
-            const data = await requestJson(`${api}/cdn.json`)
+            const data = await requestJsonWithFallback(`${api}/cdn.json`)
             if (!isCdnData(data)) throw new TypeError('无效 CDN 数据')
             cdnDataCache = data
             storeCdnData(data)
@@ -1953,7 +1981,8 @@
         const diagnosticsNodeName = stripNodeSuffix(getTargetCdnNode('diagnostics'))
         const liveNodeName = stripNodeSuffix(getTargetCdnNode('live'))
         GM_registerMenuCommand(`📺CCB (${mainNodeName} | ${liveNodeName} | ${diagnosticsNodeName})`, () => { openPanel() })
-        GM_registerMenuCommand('阅读文档 | 建议反馈 | 版本回退', () => { window.open('https://github.com/Kanda-Akihito-Kun/ccb') })
+        GM_registerMenuCommand('阅读文档 | 建议反馈 | 版本回退', () => { window.open('https://github.com/StillMi/ccb') })
+        GM_registerMenuCommand('原版 CCB by 鼠鼠今天吃嘉然', () => { window.open('https://github.com/Kanda-Akihito-Kun/ccb') })
     }
 
     logger('CCB 加载完成', { host: location.host, path: location.pathname })
